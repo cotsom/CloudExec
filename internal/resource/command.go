@@ -109,6 +109,8 @@ func (c *Command) Run(cmd *cobra.Command, args []string) {
 			}()
 			// Running check of default connection
 			err := c.Check(target)
+			// Flush the check/auth results before the module output
+			c.Logger.DeferPrint()
 			// If target is alive
 			if err != nil || c.Opts.Module == "" {
 				return
