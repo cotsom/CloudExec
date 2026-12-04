@@ -64,7 +64,9 @@ func (l *Logger) List(text string) {
 func (l *Logger) DeferPrint() {
 	l.mu.Lock()
 	defer l.mu.Unlock()
-	fmt.Print(l.buffers[getGorutineID()])
+	gid := getGorutineID()
+	fmt.Print(l.buffers[gid])
+	delete(l.buffers, gid)
 }
 
 func NewLogger() *Logger {

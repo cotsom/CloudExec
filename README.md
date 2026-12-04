@@ -116,6 +116,30 @@ clx consul 127.0.0.1 --port 443 --ssrf-network 192.168.1.0/24 --ssrf-port 8080
 ```
 
 
+# Vault
+This mode is designed to discover & exploit HashiCorp Vault. It will scan and highlight all found hosts with Vault API (unauthenticated `/v1/sys/seal-status`), showing version. With `-token` or `-u`/`-p` (userpass) or `-r` + SA JWT in `-token` (kubernetes auth) it validates credentials - a `root` policy token is highlighted with yellow `Pwned!`.
+
+**Modules**:
+* **mounts** - list visible secret and auth mounts (KV engines and versions)
+* **enum** - enumerate secret paths in a KV mount: recursive metadata listing when the `list` capability is granted, brute-force of common names otherwise (`-mount`, `-wordlist`)
+* **dump** - download secrets to `-out` dir (default `./vault-secrets/`): `--path` for a single secret, `-f` for a path list, or everything discovered by enum/listing
+* **roles** - enumerate kubernetes auth roles without authentication via the login endpoint `400/403` oracle (`--role-prefix`, `--role-suffixes` - small default set `r,rw`, `full` for the extended set, `-wordlist`)
+
+Built-in dictionaries are generic (industry-common app/secret names) and work against any organization. Conventions of a specific target belong in a `-w` wordlist: one path candidate per line (`app/secret` or `mount/app/secret`).
+
+**Examples:** 
+```bash
+clx vault 10.10.10.1
+clx vault 10.10.10.1 -token hvs.xxxx
+clx vault 10.10.10.1 -u admin -p 'password' -M mounts
+clx vault 10.10.10.1 -u admin -p 'password' -M enum -m kv
+clx vault 10.10.10.1 -u admin -p 'password' -M dump -o ./secrets
+clx vault 10.10.10.1 -r my-app-role -token eyJhbGciOi... -M dump --path kv/app/db
+clx vault 10.10.10.1 -M roles --role-prefix myorg-
+clx vault 10.10.10.1 -M roles --role-prefix myorg- --role-suffixes full
+```
+
+
 # Install
 Go 1.23+
 
