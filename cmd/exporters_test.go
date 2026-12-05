@@ -9,7 +9,6 @@ import (
 	"net/http/httptest"
 	"os"
 	"path/filepath"
-	"strconv"
 	"strings"
 	"sync"
 	"sync/atomic"
@@ -224,6 +223,40 @@ func TestExportersOptions(t *testing.T) {
 	}
 }
 
+func TestParseExportersPorts(t *testing.T) {
+	for _, tt := range []struct {
+		value       string
+		first, last int
+	}{
+		{"", ExportersPortBegin, ExportersPortEnd},
+		{"9100", 9100, 9100},
+		{"9100-9200", 9100, 9200},
+		{"9100-9100", 9100, 9100},
+		{"1", 1, 1},
+		{"65535", 65535, 65535},
+		{"1-65535", 1, 65535},
+		{" 9100-9200 ", 9100, 9200},
+	} {
+		t.Run(tt.value, func(t *testing.T) {
+			first, last, err := parseExportersPorts(tt.value)
+			if err != nil || first != tt.first || last != tt.last {
+				t.Fatalf("parseExportersPorts(%q) = %d, %d, %v; want %d, %d", tt.value, first, last, err, tt.first, tt.last)
+			}
+		})
+	}
+	for _, value := range []string{
+		"0", "-1", "65536", "bad", "9100,9200", "9100-", "-9200",
+		"9200-9100", "0-9200", "9100-65536", "9100-bad", "bad-9200",
+		"9100-9200-9300", "999999999999999999999999",
+	} {
+		t.Run(value, func(t *testing.T) {
+			if _, _, err := parseExportersPorts(value); err == nil {
+				t.Fatalf("accepted invalid ports %q", value)
+			}
+		})
+	}
+}
+
 func TestExporterRelayRecognizesExporterTitle(t *testing.T) {
 	var requested string
 	s := exporterScanner{
@@ -241,19 +274,16 @@ func TestExporterRelayRecognizesExporterTitle(t *testing.T) {
 
 // A scan with more targets than workers must finish without any findings.
 func TestExportersCommandCompletesWithNoExporters(t *testing.T) {
-	server := httptest.NewServer(http.NotFoundHandler())
+	var requests atomic.Int32
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		requests.Add(1)
+		http.NotFound(w, r)
+	}))
 	defer server.Close()
 	host, portString, err := net.SplitHostPort(server.Listener.Addr().String())
 	if err != nil {
 		t.Fatal(err)
 	}
-	port, err := strconv.Atoi(portString)
-	if err != nil {
-		t.Fatal(err)
-	}
-	first, last := ExportersPortBegin, ExportersPortEnd
-	ExportersPortBegin, ExportersPortEnd = port, port
-	defer func() { ExportersPortBegin, ExportersPortEnd = first, last }()
 	targetFile := filepath.Join(t.TempDir(), "targets.txt")
 	if err := os.WriteFile(targetFile, []byte(strings.Repeat(host+"\n", 3)), 0600); err != nil {
 		t.Fatal(err)
@@ -262,6 +292,7 @@ func TestExportersCommandCompletesWithNoExporters(t *testing.T) {
 	cmd.Flags().Int("threads", 1, "")
 	cmd.Flags().String("timeout", "1", "")
 	cmd.Flags().String("inputlist", targetFile, "")
+	cmd.Flags().String("port", portString, "")
 	ctx, cancel := context.WithTimeout(context.Background(), 2*time.Second)
 	defer cancel()
 	cmd.SetContext(ctx)
@@ -271,6 +302,9 @@ func TestExportersCommandCompletesWithNoExporters(t *testing.T) {
 	case err := <-done:
 		if err != nil {
 			t.Fatal(err)
+		}
+		if got := requests.Load(); got != 3 {
+			t.Fatalf("requests to selected port = %d, want 3", got)
 		}
 	case <-time.After(3 * time.Second):
 		t.Fatal("exporters command deadlocked after workers returned without findings")

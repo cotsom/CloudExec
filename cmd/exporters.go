@@ -65,6 +65,10 @@ func runExporters(cmd *cobra.Command, args []string) error {
 	if err != nil {
 		return err
 	}
+	firstPort, lastPort, err := parseExportersPorts(flags["port"])
+	if err != nil {
+		return err
+	}
 	targets, err := utils.GetTargets(flags, args)
 	if err != nil {
 		return err
@@ -84,7 +88,24 @@ func runExporters(cmd *cobra.Command, args []string) error {
 		relay:  RelayFlag,
 		report: utils.Colorize,
 	}
-	return scanner.scan(cmd.Context(), targets, threads, ExportersPortBegin, ExportersPortEnd)
+	return scanner.scan(cmd.Context(), targets, threads, firstPort, lastPort)
+}
+
+func parseExportersPorts(value string) (int, int, error) {
+	value = strings.TrimSpace(value)
+	if value == "" {
+		return ExportersPortBegin, ExportersPortEnd, nil
+	}
+	first, last, isRange := strings.Cut(value, "-")
+	if !isRange {
+		last = first
+	}
+	firstPort, firstErr := strconv.Atoi(first)
+	lastPort, lastErr := strconv.Atoi(last)
+	if firstErr != nil || lastErr != nil || firstPort < 1 || lastPort > 65535 || firstPort > lastPort {
+		return 0, 0, fmt.Errorf("port must be a number or an ascending range within 1-65535 (e.g. 9100 or 9100-9200)")
+	}
+	return firstPort, lastPort, nil
 }
 
 func exportersOptions(flags map[string]string) (int, time.Duration, error) {
@@ -107,6 +128,7 @@ func init() {
 	rootCmd.AddCommand(exportersCmd)
 	exportersCmd.Flags().IntP("threads", "t", 100, "Maximum concurrent exporter checks across all hosts and ports")
 	exportersCmd.Flags().StringP("inputlist", "i", "", "Input from list of hosts")
+	exportersCmd.Flags().String("port", "", fmt.Sprintf("Exporter port or inclusive range (e.g. 9100 or 9100-9200; default %d-%d)", ExportersPortBegin, ExportersPortEnd))
 	exportersCmd.Flags().StringP("module", "M", "", "Choose module")
 	exportersCmd.Flags().StringP("timeout", "", "2", "Seconds to wait for each HTTP response")
 	exportersCmd.Flags().BoolVarP(&RelayFlag, "relay", "r", false, "Enable relay attack")
