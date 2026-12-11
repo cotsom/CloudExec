@@ -7,6 +7,7 @@ import (
 	"bytes"
 	"context"
 	"crypto/tls"
+	"errors"
 	"fmt"
 	"io"
 	"net"
@@ -37,10 +38,17 @@ var RelayEndpoints = map[string]string{
 	"elasticsearch": "/probe?target=",
 }
 
-var DebugEndpoints = []string{
+var ExporterEndpoints = []string{
 	"/debug/vars",
-	"/debug/pprof/cmdline",
+	"/debug/vars/cmdline",
+	"/debug",
 	"/debug/pprof/",
+	"/debug/pprof",
+	"/debug/pprof/cmdline",
+	"/probe",
+	"/scrape",
+	"/metrics",
+	"/metrics/",
 }
 
 const maxExporterBodySize = 4 << 20
@@ -49,10 +57,12 @@ var exportersCmd = &cobra.Command{
 	Use:   "exporters",
 	Short: "Prometheus exporters Weaknesses",
 	Long: `General Exporters Weaknesses:
+			- /metrics and /metrics/
+			- /debug
 			- /debug/pprof/
 			- /debug/pprof/cmdline
 			- /debug/vars
-			- relay attacks`,
+			- /probe and /scrape route availability`,
 	RunE: runExporters,
 }
 
@@ -131,7 +141,7 @@ func init() {
 	exportersCmd.Flags().String("port", "", fmt.Sprintf("Exporter port or inclusive range (e.g. 9100 or 9100-9200; default %d-%d)", ExportersPortBegin, ExportersPortEnd))
 	exportersCmd.Flags().StringP("module", "M", "", "Choose module")
 	exportersCmd.Flags().StringP("timeout", "", "2", "Seconds to wait for each HTTP response")
-	exportersCmd.Flags().BoolVarP(&RelayFlag, "relay", "r", false, "Enable relay attack")
+	exportersCmd.Flags().BoolVarP(&RelayFlag, "relay", "r", false, "Check exporter relay endpoint availability without a target")
 }
 
 type exporterScanner struct {
@@ -205,46 +215,77 @@ func (s *exporterScanner) fetch(ctx context.Context, url string) ([]byte, int, e
 }
 
 func (s *exporterScanner) checkPort(ctx context.Context, baseURL string) {
-	body, status, err := s.fetch(ctx, baseURL)
-	if err != nil || status != http.StatusOK {
-		return
-	}
-	exporterType, err := utils.ParseExportersType(bytes.NewReader(body))
-	if err != nil {
-		return
-	}
-	s.report(utils.ColorBlue, fmt.Sprintf("[*] %s - detected %s", baseURL, exporterType))
-
-	for _, endpoint := range DebugEndpoints {
+	exporterType := ""
+	pprofKnown := false
+	matched := make(map[string]bool)
+	for _, endpoint := range ExporterEndpoints {
+		if ctx.Err() != nil {
+			return
+		}
+		family := strings.TrimSuffix(endpoint, "/")
+		if matched[family] {
+			continue
+		}
 		url := baseURL + endpoint
 		body, status, err := s.fetch(ctx, url)
 		if err != nil {
+			// A failed dial cannot be fixed by another path on the same port.
+			var opErr *net.OpError
+			if errors.As(err, &opErr) && opErr.Op == "dial" {
+				return
+			}
 			if ctx.Err() == nil {
 				s.report(utils.ColorYellow, fmt.Sprintf("[*] %s - request failed: %v", url, err))
 			}
 			continue
 		}
-		if status != http.StatusOK || len(bytes.TrimSpace(body)) == 0 {
+		if status == http.StatusUnauthorized || status == http.StatusForbidden {
+			s.report(utils.ColorYellow, fmt.Sprintf("[*] %s - access denied (HTTP %d; endpoint presence unconfirmed)", url, status))
 			continue
 		}
-		text := strings.ReplaceAll(string(body), "\x00", " ")
-		if endpoint == "/debug/vars" {
-			data, err := utils.UnmarshallJsonString(text)
-			if err != nil {
-				continue
-			}
-			// Decode JSON escaping and join argv for rules spanning arguments.
-			// Also scan the whole document: expvars can expose other secrets.
-			if cmdline, ok := utils.ExportersExtractCmdline(data); ok {
-				text = cmdline + "\n" + text
-			}
+		if len(bytes.TrimSpace(body)) == 0 {
+			continue
 		}
-		s.report(utils.ColorGreen, fmt.Sprintf("[*] %s - found", url))
+		info, ok := utils.InspectExporterEndpoint(endpoint, status, body, pprofKnown)
+		if !ok {
+			if endpoint == "/debug" && status == http.StatusOK {
+				s.report(utils.ColorYellow, fmt.Sprintf("[*] %s - HTTP 200 (unrecognized debug response; vars checked separately)", url))
+			}
+			continue
+		}
+		matched[family] = true
+		if info.RequiredParam != "" {
+			s.report(utils.ColorYellow, fmt.Sprintf("[*] %s - %s detected (HTTP %d; %s required, downstream connection not tested)", url, info.Kind, status, info.RequiredParam))
+			continue
+		}
+		pprofKnown = pprofKnown || info.Kind == "Go pprof index"
+		s.report(utils.ColorGreen, fmt.Sprintf("[*] %s - found (%s)", url, info.Kind))
+		if info.ExporterType != "" && exporterType == "" {
+			exporterType = info.ExporterType
+			s.report(utils.ColorBlue, fmt.Sprintf("[*] %s - detected %s (metrics)", baseURL, exporterType))
+		}
+		if info.Kind == "Prometheus metrics" {
+			continue
+		}
+		text := info.Cmdline + "\n" + strings.ReplaceAll(string(body), "\x00", " ")
 		if secret := secretsengine.FindSecrets(text); secret != "" {
 			s.report(utils.ColorRed, fmt.Sprintf("[*] %s - secret: %s", url, secret))
 		}
 	}
-	if s.relay && ctx.Err() == nil {
+	if ctx.Err() != nil {
+		return
+	}
+	// The landing page only adds a type hint; it never gates endpoint checks.
+	body, status, err := s.fetch(ctx, baseURL)
+	if err == nil && status == http.StatusOK {
+		if hint, err := utils.ParseExportersType(bytes.NewReader(body)); err == nil {
+			s.report(utils.ColorBlue, fmt.Sprintf("[*] %s - HTML hint: %s", baseURL, hint))
+			if exporterType == "" {
+				exporterType = hint
+			}
+		}
+	}
+	if s.relay && exporterType != "" && ctx.Err() == nil && !matched["/probe"] && !matched["/scrape"] {
 		s.checkRelay(ctx, baseURL, exporterType)
 	}
 }
@@ -260,8 +301,17 @@ func (s *exporterScanner) checkRelay(ctx context.Context, baseURL, exporterType 
 	if !ok {
 		return
 	}
-	body, _, err := s.fetch(ctx, baseURL+endpoint)
-	if err == nil && len(body) > 0 {
-		s.report(utils.ColorYellow, fmt.Sprintf("[*] %s%s - potential relay", baseURL, endpoint))
+	path, _, _ := strings.Cut(endpoint, "?")
+	// Other handlers, such as /pve, can use a default backend when target is
+	// absent. Only these routes have a verified missing-target early return.
+	if path != "/probe" && path != "/scrape" {
+		return
+	}
+	body, status, err := s.fetch(ctx, baseURL+path)
+	if err != nil {
+		return
+	}
+	if info, ok := utils.InspectExporterEndpoint(path, status, body, false); ok && info.RequiredParam != "" {
+		s.report(utils.ColorYellow, fmt.Sprintf("[*] %s%s - %s detected (%s required; downstream connection not tested)", baseURL, path, info.Kind, info.RequiredParam))
 	}
 }

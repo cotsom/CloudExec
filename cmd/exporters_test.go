@@ -27,6 +27,10 @@ func exporterTestResponse(status int, body string) *http.Response {
 	return &http.Response{StatusCode: status, Body: io.NopCloser(strings.NewReader(body)), Header: make(http.Header)}
 }
 
+const exporterTestPprofIndex = `<html><head><title>/debug/pprof/</title></head><body>Types of profiles available:<a href="cmdline">cmdline</a><h2>Profile Descriptions</h2></body></html>`
+
+const exporterTestMetrics = "# HELP node_exporter_build_info Exporter build information.\n# TYPE node_exporter_build_info gauge\nnode_exporter_build_info{version=\"test\"} 1\n"
+
 func TestExporterDebugEndpoints(t *testing.T) {
 	for _, tt := range []struct {
 		name       string
@@ -38,7 +42,7 @@ func TestExporterDebugEndpoints(t *testing.T) {
 	}{
 		{"vars argv", `{"cmdline":["exporter","--password=example"]}`, 200, "exporter", "--password=example", true},
 		{"pprof fallback", `not found`, 404, "exporter\x00--password\x00example", "--password example", false},
-		{"vars outside cmdline", `{"db":"postgres://demo:example@localhost/db"}`, 200, "exporter", "postgres://demo:example@localhost/db", true},
+		{"vars outside cmdline", `{"memstats":{"Alloc":1,"TotalAlloc":2,"Sys":3},"db":"postgres://demo:example@localhost/db"}`, 200, "exporter", "postgres://demo:example@localhost/db", true},
 		{"malformed vars", `<html>not JSON</html>`, 200, "exporter", "", false},
 		{"unauthorized vars", `{"cmdline":["--password=example"]}`, 401, "exporter", "", false},
 	} {
@@ -56,17 +60,19 @@ func TestExporterDebugEndpoints(t *testing.T) {
 					case "/debug/pprof/cmdline":
 						return exporterTestResponse(200, tt.cmdline), nil
 					case "/debug/pprof/":
-						return exporterTestResponse(200, "<title>/debug/pprof/</title>"), nil
+						return exporterTestResponse(200, exporterTestPprofIndex), nil
+					case "/metrics":
+						return exporterTestResponse(200, exporterTestMetrics), nil
 					default:
-						t.Fatalf("unexpected URL %s", r.URL)
-						return nil, errors.New("unexpected URL")
+						return exporterTestResponse(404, "not found"), nil
 					}
 				})},
 				report: func(_ utils.Color, message string) { reports = append(reports, message) },
 			}
 			s.checkPort(context.Background(), "http://example.test:9100")
-			if len(paths) != 4 {
-				t.Fatalf("requested %v; all debug endpoints must be checked", paths)
+			wantPaths := []string{"/debug/vars", "/debug/vars/cmdline", "/debug", "/debug/pprof/", "/debug/pprof/cmdline", "/probe", "/scrape", "/metrics", ""}
+			if strings.Join(paths, "|") != strings.Join(wantPaths, "|") {
+				t.Fatalf("requested %v, want %v; HTML must be last and confirmed slash aliases checked once", paths, wantPaths)
 			}
 			output := strings.Join(reports, "\n")
 			if got := strings.Contains(output, "/debug/vars - found"); got != tt.wantVars {
@@ -79,6 +85,182 @@ func TestExporterDebugEndpoints(t *testing.T) {
 				t.Errorf("unexpected secret: %s", output)
 			}
 		})
+	}
+}
+
+func TestExporterEndpointsDoNotRequireHTML(t *testing.T) {
+	for _, root := range []struct {
+		name, body string
+		status     int
+		err        error
+	}{
+		{name: "missing root", status: 404, body: "not found"},
+		{name: "protected root", status: 401, body: "login required"},
+		{name: "non HTML root", status: 200, body: "healthy"},
+		{name: "root error", err: io.ErrUnexpectedEOF},
+	} {
+		t.Run(root.name, func(t *testing.T) {
+			var paths, reports []string
+			s := exporterScanner{
+				client: &http.Client{Transport: exporterTestTransport(func(r *http.Request) (*http.Response, error) {
+					paths = append(paths, r.URL.Path)
+					switch r.URL.Path {
+					case "":
+						if root.err != nil {
+							return nil, root.err
+						}
+						return exporterTestResponse(root.status, root.body), nil
+					case "/debug/vars":
+						return exporterTestResponse(200, `{"cmdline":["exporter","--password=example"]}`), nil
+					case "/metrics":
+						return exporterTestResponse(200, exporterTestMetrics), nil
+					default:
+						return exporterTestResponse(404, "not found"), nil
+					}
+				})},
+				report: func(_ utils.Color, message string) { reports = append(reports, message) },
+			}
+			s.checkPort(context.Background(), "http://example.test:9100")
+			output := strings.Join(reports, "\n")
+			for _, want := range []string{"/debug/vars - found", "secret: --password=example", "/metrics - found", "detected Node Exporter (metrics)"} {
+				if !strings.Contains(output, want) {
+					t.Errorf("missing %q: %s", want, output)
+				}
+			}
+			if paths[0] == "" || paths[len(paths)-1] != "" {
+				t.Fatalf("HTML must be optional and requested last: %v", paths)
+			}
+		})
+	}
+}
+
+func TestExporterDebugAndProbeRoutesAreIndependent(t *testing.T) {
+	var reports []string
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.URL.RawQuery != "" {
+			t.Errorf("detection must not supply a target: %s", r.URL)
+		}
+		switch r.URL.Path {
+		case "/debug":
+			io.WriteString(w, "<h1>Diagnostics</h1>")
+		case "/debug/vars":
+			http.Error(w, "forbidden", http.StatusForbidden)
+		case "/debug/vars/cmdline":
+			io.WriteString(w, `["exporter","--password=example"]`)
+		case "/probe":
+			http.Error(w, "target is required", http.StatusBadRequest)
+		case "/scrape":
+			http.Error(w, "'target' parameter must be specified", http.StatusBadRequest)
+		default:
+			http.NotFound(w, r)
+		}
+	}))
+	defer server.Close()
+	s := exporterScanner{
+		client: server.Client(),
+		report: func(_ utils.Color, message string) { reports = append(reports, message) },
+	}
+	s.checkPort(context.Background(), server.URL)
+	output := strings.Join(reports, "\n")
+	for _, want := range []string{
+		"/debug - HTTP 200 (unrecognized debug response",
+		"/debug/vars - access denied (HTTP 403",
+		"/debug/vars/cmdline - found (cmdline JSON)",
+		"secret: --password=example",
+		"/probe - probe route detected (HTTP 400; target required",
+		"/scrape - scrape route detected (HTTP 400; target required",
+	} {
+		if !strings.Contains(output, want) {
+			t.Errorf("missing %q: %s", want, output)
+		}
+	}
+	for _, bad := range []string{"/debug/vars - found", "potential relay", "relay confirmed", "detected Postgres Exporter"} {
+		if strings.Contains(output, bad) {
+			t.Errorf("false claim %q: %s", bad, output)
+		}
+	}
+}
+
+func TestExporterDebugRootDoesNotImplyVars(t *testing.T) {
+	var reports []string
+	s := exporterScanner{
+		client: &http.Client{Transport: exporterTestTransport(func(r *http.Request) (*http.Response, error) {
+			switch r.URL.Path {
+			case "/debug":
+				return exporterTestResponse(200, `{"cmdline":["exporter","--password=example"]}`), nil
+			case "/debug/vars":
+				return exporterTestResponse(403, "forbidden"), nil
+			default:
+				return exporterTestResponse(404, "not found"), nil
+			}
+		})},
+		report: func(_ utils.Color, message string) { reports = append(reports, message) },
+	}
+	s.checkPort(context.Background(), "http://example.test:9100")
+	output := strings.Join(reports, "\n")
+	if !strings.Contains(output, "/debug - found (Go expvar)") || !strings.Contains(output, "/debug/vars - access denied") || strings.Contains(output, "/debug/vars - found") {
+		t.Fatalf("debug and vars availability must remain independent: %s", output)
+	}
+}
+
+func TestExporterCatchAllAndRedirectsDoNotConfirmEndpoints(t *testing.T) {
+	for _, redirect := range []bool{false, true} {
+		var reports []string
+		server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			if redirect && r.URL.Path != "/" {
+				http.Redirect(w, r, "/", http.StatusFound)
+				return
+			}
+			io.WriteString(w, "<html><h1>Node Exporter</h1><a href='/metrics'>Metrics</a></html>")
+		}))
+		s := exporterScanner{client: server.Client(), report: func(_ utils.Color, message string) { reports = append(reports, message) }}
+		s.checkPort(context.Background(), server.URL)
+		server.Close()
+		output := strings.Join(reports, "\n")
+		if strings.Contains(output, " - found") || strings.Contains(output, "route detected") || strings.Contains(output, "secret:") {
+			t.Fatalf("catch-all HTML confirmed endpoints (redirect=%v): %s", redirect, output)
+		}
+		if !strings.Contains(output, "HTML hint: Node Exporter") {
+			t.Fatalf("missing additional HTML hint: %s", output)
+		}
+	}
+}
+
+func TestExporterMetricsSlashFallback(t *testing.T) {
+	var reports []string
+	var canonical, fallback atomic.Int32
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		switch r.URL.Path {
+		case "/metrics":
+			canonical.Add(1)
+			http.NotFound(w, r)
+		case "/metrics/":
+			fallback.Add(1)
+			io.WriteString(w, exporterTestMetrics)
+		default:
+			http.NotFound(w, r)
+		}
+	}))
+	defer server.Close()
+	s := exporterScanner{client: server.Client(), report: func(_ utils.Color, message string) { reports = append(reports, message) }}
+	s.checkPort(context.Background(), server.URL)
+	if canonical.Load() != 1 || fallback.Load() != 1 || !strings.Contains(strings.Join(reports, "\n"), "/metrics/ - found (Prometheus metrics)") {
+		t.Fatalf("metrics fallback was not detected: %v", reports)
+	}
+}
+
+func TestExporterDialFailureStopsPort(t *testing.T) {
+	requests := 0
+	s := exporterScanner{
+		client: &http.Client{Transport: exporterTestTransport(func(*http.Request) (*http.Response, error) {
+			requests++
+			return nil, &net.OpError{Op: "dial", Net: "tcp", Err: errors.New("connection refused")}
+		})},
+		report: func(utils.Color, string) { t.Fatal("closed port must not produce findings") },
+	}
+	s.checkPort(context.Background(), "http://example.test:9100")
+	if requests != 1 {
+		t.Fatalf("closed port received %d requests, want one", requests)
 	}
 }
 
@@ -116,7 +298,7 @@ func TestExporterGlobalConcurrencyAndFailureRecovery(t *testing.T) {
 	if peak.Load() > 3 || peak.Load() < 2 {
 		t.Fatalf("maximum concurrent requests = %d, want 2..3", peak.Load())
 	}
-	if roots.Load() != 20 || len(seen) != 80 {
+	if roots.Load() != 20 || len(seen) != 20*(len(ExporterEndpoints)+1) {
 		t.Fatalf("scan lost jobs after request failures: roots=%d, URLs=%d", roots.Load(), len(seen))
 	}
 	if !seen["http://[::1]:9100/debug/pprof/"] {
@@ -267,8 +449,30 @@ func TestExporterRelayRecognizesExporterTitle(t *testing.T) {
 		report: func(utils.Color, string) {},
 	}
 	s.checkRelay(context.Background(), "http://example.test:9187", "Prometheus PostgreSQL Exporter")
-	if requested != "/probe?target=" {
+	if requested != "/probe" {
 		t.Fatalf("relay request = %q", requested)
+	}
+}
+
+func TestExporterRelayDoesNotProbeDefaultBackendOrHTML(t *testing.T) {
+	requests := 0
+	s := exporterScanner{
+		client: &http.Client{Transport: exporterTestTransport(func(r *http.Request) (*http.Response, error) {
+			requests++
+			if r.URL.RawQuery != "" {
+				t.Errorf("unexpected target parameter: %s", r.URL)
+			}
+			return exporterTestResponse(200, "<h1>Exporter</h1>"), nil
+		})},
+		report: func(utils.Color, string) { t.Fatal("HTML must not confirm a relay route") },
+	}
+	s.checkRelay(context.Background(), "http://example.test:9221", "Proxmox Exporter")
+	if requests != 0 {
+		t.Fatal("PVE route can start collection with a default target")
+	}
+	s.checkRelay(context.Background(), "http://example.test:9187", "Postgres Exporter")
+	if requests != 1 {
+		t.Fatal("expected a single no-target route check")
 	}
 }
 
@@ -276,7 +480,9 @@ func TestExporterRelayRecognizesExporterTitle(t *testing.T) {
 func TestExportersCommandCompletesWithNoExporters(t *testing.T) {
 	var requests atomic.Int32
 	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		requests.Add(1)
+		if r.URL.Path == "/" {
+			requests.Add(1)
+		}
 		http.NotFound(w, r)
 	}))
 	defer server.Close()
