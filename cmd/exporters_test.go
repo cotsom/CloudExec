@@ -264,6 +264,31 @@ func TestExporterDialFailureStopsPort(t *testing.T) {
 	}
 }
 
+func TestExporterRequestFailuresAreSilentAndDoNotHideFindings(t *testing.T) {
+	for _, requestErr := range []error{io.EOF, io.ErrUnexpectedEOF, context.DeadlineExceeded, errors.New("connection reset by peer")} {
+		t.Run(requestErr.Error(), func(t *testing.T) {
+			var reports []string
+			s := exporterScanner{
+				client: &http.Client{Transport: exporterTestTransport(func(r *http.Request) (*http.Response, error) {
+					switch r.URL.Path {
+					case "/debug/vars":
+						return nil, requestErr
+					case "/metrics":
+						return exporterTestResponse(200, exporterTestMetrics), nil
+					default:
+						return exporterTestResponse(404, "not found"), nil
+					}
+				})},
+				report: func(_ utils.Color, message string) { reports = append(reports, message) },
+			}
+			s.checkPort(context.Background(), "http://example.test:9100")
+			if len(reports) != 2 || !strings.Contains(reports[0], "/metrics - found") || !strings.Contains(reports[1], "detected Node Exporter") {
+				t.Fatalf("expected only findings after a failed request, got %v", reports)
+			}
+		})
+	}
+}
+
 func TestExporterGlobalConcurrencyAndFailureRecovery(t *testing.T) {
 	var active, peak, roots atomic.Int32
 	var mu sync.Mutex

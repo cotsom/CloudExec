@@ -234,9 +234,6 @@ func (s *exporterScanner) checkPort(ctx context.Context, baseURL string) {
 			if errors.As(err, &opErr) && opErr.Op == "dial" {
 				return
 			}
-			if ctx.Err() == nil {
-				s.report(utils.ColorYellow, fmt.Sprintf("[*] %s - request failed: %v", url, err))
-			}
 			continue
 		}
 		if status == http.StatusUnauthorized || status == http.StatusForbidden {
